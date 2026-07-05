@@ -1,0 +1,282 @@
+version: "3.9"
+
+# =========================================================================
+# DevOps Home-Lab: Full Web Stack on Docker
+# Front-End + Back-End + MySQL + Nginx Reverse Proxy + Prometheus/Grafana/cAdvisor
+# =========================================================================
+
+networks:
+  net-edge:            # الشبكة الوحيدة اللي فيها منفذ للخارج (Host) عبر الـ Proxy
+    driver: bridge
+  net-proxy-front:      # Proxy <-> Frontend فقط
+    driver: bridge
+    internal: true
+  net-proxy-back:       # Proxy <-> Backend فقط
+    driver: bridge
+    internal: true
+  net-back-db:          # Backend <-> MySQL <-> mysqld-exporter فقط
+    driver: bridge
+    internal: true
+  net-monitoring:       # Prometheus <-> cAdvisor <-> Grafana <-> exporters فقط
+    driver: bridge
+
+volumes:
+  mysql-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+
+  # ------------------------- DATABASE -------------------------
+  mysql:
+    image: mysql:8.0
+    container_name: lab-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - net-back-db
+    # unless-stopped: عايزينها ترجع لوحدها بعد كرش او ريبووت للسيرفر،
+    # لكن لو الادمن وقفها يدوي (docker stop) تفضل واقفة لحد ما هو يشغلها بنفسه (عكس always)
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"      # الداتابيز اكتر خدمة محتاجة CPU/RAM للـ InnoDB buffer pool والـ queries
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+    logging:
+      # json-file عشان لوجز الداتابيز مهمة للتحليل والـ audit، بس بحد اقصى للحجم عشان الديسك ميمتلئش
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mysqld-exporter:
+    image: prom/mysqld-exporter:latest
+    container_name: lab-mysqld-exporter
+    environment:
+      DATA_SOURCE_NAME: "${MYSQL_USER}:${MYSQL_PASSWORD}@(mysql:3306)/"
+    networks:
+      - net-back-db
+      - net-monitoring
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.2"
+          memory: 64M
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # ------------------------- BACKEND (API) -------------------------
+  backend:
+    build:
+      context: ./backend
+    container_name: lab-backend
+    environment:
+      DB_HOST: mysql
+      DB_USER: ${MYSQL_USER}
+      DB_PASSWORD: ${MYSQL_PASSWORD}
+      DB_NAME: ${MYSQL_DATABASE}
+      PORT: 3000
+    networks:
+      - net-back-db
+      - net-proxy-back
+      - net-monitoring
+    depends_on:
+      mysql:
+        condition: service_healthy
+    # on-failure:5  -> الباك اند لو عمل كرش (bug/exception) يحاول يرجع لحد 5 مرات بس،
+    # لو المشكلة مستمرة (زي كونفيج غلط) منمنعوش يفضل يلف لانهاية بلا داعي
+    restart: on-failure:5
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+    logging:
+      # الباك اند بيطلع لوجز مهمة لتتبع الاخطاء وطلبات الـ API، json-file كافي مع rotation
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # ------------------------- FRONTEND -------------------------
+  frontend:
+    build:
+      context: ./frontend
+    container_name: lab-frontend
+    networks:
+      - net-proxy-front
+    # unless-stopped: خدمة static بسيطة، مفيش داعي لمحاولات on-failure محدودة،
+    # كفاية انها ترجع تشتغل تلقائي بعد اي كرش او ريستارت للسيرفر
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging:
+      # ملفات static، حجم اللوجز صغير جدا فمنعملش overhead بتخصيص كبير
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # ------------------------- PROXY (Nginx) -------------------------
+  proxy:
+    image: nginx:1.27-alpine
+    container_name: lab-proxy
+    volumes:
+      - ./proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8080:80"     # النقطة الوحيدة المفتوحة للخارج/الهوست
+    networks:
+      - net-edge
+      - net-proxy-front
+      - net-proxy-back
+      - net-monitoring   # عشان prometheus يقدر يقرأ /stub_status لو حبيت تفعله
+    depends_on:
+      - frontend
+      - backend
+    # always: هو نقطة الدخول الوحيدة للنظام (Entry point)، لازم يكون شغال دايما
+    # حتى لو حد وقفه يدوي بالغلط يرجع تاني مع الدوكر ديمون
+    restart: always
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:80/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+    logging:
+      # لوجز الترافيك (access/error) مهمة جدا للمونيتورينج والامان
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ------------------------- MONITORING -------------------------
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: lab-cadvisor
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    networks:
+      - net-monitoring
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: 128M
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: lab-prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - net-monitoring
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: lab-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"   # للوصول المباشر للداشبورد (ممكن تعمله عن طريق البروكسي كمان)
+    networks:
+      - net-monitoring
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
