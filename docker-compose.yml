@@ -230,6 +230,9 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
+    # --- 🌟 ضيف السطور دي هنا لفتح البورت للهوست 🌟 ---
+    ports:
+      - "9090:9090"
     networks:
       - net-monitoring
     restart: unless-stopped
@@ -249,6 +252,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
+
   grafana:
     image: grafana/grafana:latest
     container_name: lab-grafana
@@ -259,7 +263,7 @@ services:
       - grafana-data:/var/lib/grafana
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
     ports:
-      - "3000:3000"   # للوصول المباشر للداشبورد (ممكن تعمله عن طريق البروكسي كمان)
+      - "3001:3000"   # للوصول المباشر للداشبورد (ممكن تعمله عن طريق البروكسي كمان)
     networks:
       - net-monitoring
     depends_on:
